@@ -218,6 +218,50 @@ def test_reindex_adds_updates_and_removes(catalog, tmp_path):
     assert catalog.get_project("requests").latest == "3.0"
 
 
+def _sha(data):
+    import hashlib
+
+    return hashlib.sha256(data).hexdigest()
+
+
+def test_reindex_records_the_hash_of_files_it_adds(catalog, tmp_path):
+    local, cache = tmp_path / "p", tmp_path / "c"
+    local.mkdir(), cache.mkdir()
+    _write(local, "mine", "mine-1.0-py3-none-any.whl", b"12345")
+    catalog.reindex(local, cache)
+    assert catalog.hashes("mine") == {("local", "mine-1.0-py3-none-any.whl"): _sha(b"12345")}
+
+
+def test_reindex_replaces_the_hash_of_a_file_that_changed(catalog, tmp_path):
+    """A stale hash in the /simple/ index makes pip reject the download for as long as it stays."""
+    local, cache = tmp_path / "p", tmp_path / "c"
+    local.mkdir(), cache.mkdir()
+    _write(local, "mine", "mine-1.0-py3-none-any.whl", b"first build")
+    catalog.record_file("mine", "mine-1.0-py3-none-any.whl", "local", 11, _sha(b"first build"))
+    _write(local, "mine", "mine-1.0-py3-none-any.whl", b"a rebuilt, larger file")
+    assert catalog.reindex(local, cache) == {"added": 0, "updated": 1, "removed": 0}
+    assert catalog.hashes("mine") == {("local", "mine-1.0-py3-none-any.whl"): _sha(b"a rebuilt, larger file")}
+
+
+def test_reindex_fills_in_a_hash_that_was_never_recorded_without_counting_it(catalog, tmp_path):
+    local, cache = tmp_path / "p", tmp_path / "c"
+    local.mkdir(), cache.mkdir()
+    _write(local, "mine", "mine-1.0-py3-none-any.whl", b"12345")
+    catalog.record_file("mine", "mine-1.0-py3-none-any.whl", "local", 5)  # no hash
+    assert catalog.hashes("mine") == {}
+    assert catalog.reindex(local, cache) == {"added": 0, "updated": 0, "removed": 0}
+    assert catalog.hashes("mine")[("local", "mine-1.0-py3-none-any.whl")] == _sha(b"12345")
+
+
+def test_reindex_keeps_the_hash_of_an_unchanged_file(catalog, tmp_path):
+    local, cache = tmp_path / "p", tmp_path / "c"
+    local.mkdir(), cache.mkdir()
+    _write(local, "mine", "mine-1.0-py3-none-any.whl", b"12345")
+    catalog.record_file("mine", "mine-1.0-py3-none-any.whl", "local", 5, "ab" * 32)  # recorded when it was uploaded
+    catalog.reindex(local, cache)
+    assert catalog.hashes("mine")[("local", "mine-1.0-py3-none-any.whl")] == "ab" * 32
+
+
 def test_reindex_uses_file_mtime_as_added_time(catalog, tmp_path):
     local, cache = tmp_path / "p", tmp_path / "c"
     local.mkdir(), cache.mkdir()

@@ -328,6 +328,7 @@ Every setting can be an environment variable.
 | `SECRET_KEY` | random per process | Signs sign-in cookies. Set it when running more than one worker (the Docker image keeps one in the volume) |
 | `PYPI_SIMPLE_URL` | `https://pypi.org/simple` | Upstream index. The JSON API for package pages is derived from it, or set `PYPI_JSON_URL` |
 | `PYPIHUB_META`, `PYPIHUB_META_TTL` | on, 21600 | Package page details from PyPI: switch, and seconds a **database** copy is fresh before PyPI is asked again |
+| `PYPIHUB_FILE_CONFLICT` | `upstream` | When a file you uploaded and a file of the **same name** on the upstream index have **different hashes** (built twice: once for this server, once for pypi.org): `upstream` lists the upstream file in `/simple/`, so hashes taken from pypi.org (`--hash`, `pip-compile`, Poetry, uv) match; `local` lists yours. See "Same file name on PyPI" below |
 | `PYPIHUB_META_CACHE_TTL` | 3600 | Seconds a copy stays in the **cache** (Redis). At most `PYPIHUB_META_TTL`; `0` keeps nothing in the cache |
 | `PYPIHUB_META_MISSING_TTL` | 3600 | Seconds "PyPI does not know this package" is remembered |
 | `PYPIHUB_STATS` | on | Download counts on package pages (from pypistats.org). `0` switches them off |
@@ -374,6 +375,16 @@ database copy itself is older than 6 hours. A cache entry never outlives the dat
 minutes of freshness left is cached for 30 minutes, not 1 hour. Set the two limits with `PYPIHUB_META_TTL` and
 `PYPIHUB_META_CACHE_TTL` (and `PYPIHUB_STATS_TTL` and `PYPIHUB_STATS_CACHE_TTL`); a cache limit above the database limit is
 lowered to it, with a warning in the log.
+
+**Same file name on PyPI.** PyPI never accepts a second file with the same name, and a wheel or sdist built twice has two
+different hashes. If you upload `acme-1.0-py3-none-any.whl` here and later publish a rebuild of it on pypi.org, the
+`/simple/` index can list only one of them. With `PYPIHUB_FILE_CONFLICT=upstream` (default) it lists PyPI's, so
+installs that carry PyPI's hash (`pip install --require-hashes`, `pip-compile --generate-hashes`, Poetry and uv lock
+files) succeed; your uploaded file stays on disk and under `/packages/`. The check needs the upstream to be reachable
+and to publish a hash: otherwise your file is listed. Set `PYPIHUB_FILE_CONFLICT=local` to always list yours, for
+example for private projects whose name also exists on PyPI. A warning in the log names each file this happens to.
+`pypihub reindex` now also records the SHA-256 of files it adds and replaces the hash of a file whose size changed;
+before, it kept the old hash, and pip refused that file until the row was repaired.
 
 **Download counts.** pypi.org no longer includes download counts in its JSON API, so PyPihub copies them from
 [pypistats.org](https://pypistats.org), which limits requests per client address (about 5 per second and 30 per minute

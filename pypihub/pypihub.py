@@ -231,6 +231,10 @@ def _truthy(value):
 
 ALLOW_OVERWRITE = _truthy(os.getenv('PYPIHUB_ALLOW_OVERWRITE'))
 FILE_MAX_AGE = int(os.getenv('PYPIHUB_FILE_CACHE_SECONDS', '3600'))
+# A file you uploaded here and a file of the same name on the upstream index (you also published it to pypi.org) are two
+# different files when they were built twice. The /simple/ index can list only one: 'upstream' (default) lists the
+# upstream file, so the hashes pip, pip-tools, Poetry and uv took from pypi.org match; 'local' lists yours.
+FILE_CONFLICT = 'local' if str(os.getenv('PYPIHUB_FILE_CONFLICT', 'upstream')).strip().lower() == 'local' else 'upstream'
 CACHE_MAX_BYTES = dist.parse_size(os.environ['PYPIHUB_CACHE_MAX_SIZE']) if os.getenv('PYPIHUB_CACHE_MAX_SIZE') else 0
 app.config['MAX_CONTENT_LENGTH'] = int(float(os.getenv('PYPIHUB_MAX_UPLOAD_MB', '200')) * 1024 * 1024)
 
@@ -658,6 +662,37 @@ def serve_cached(package, filename):
     return stream_and_cache(upstream_response, entry, directory)
 
 
+_conflicts_logged = set()
+
+
+def _differs_from_upstream(directory, name, path, known_hashes, upstream_info):
+    """True when the upstream index has a file of this name whose hash is not the hash of the local file.
+
+    Such a file was built twice: once for this server, once for pypi.org. PyPI never lets a file name be replaced, so
+    its copy is the one whose hash is in every lock file and ``--hash`` line that was made against pypi.org.
+    """
+    if not upstream_info.sha256:
+        return False  # nothing to compare with
+    local_sha = known_hashes.get(('local', name))
+    if not local_sha:  # uploaded before hashes were recorded, or indexed without one: work it out, and keep it
+        local_sha = catalog_mod.file_sha256(path)
+        if local_sha:
+            try:
+                CATALOG.record_file(directory, name, 'local', os.path.getsize(path), local_sha)
+            except Exception as e:
+                logger.warning(f"Could not record the hash of {name}: {e}")
+    if not local_sha or local_sha == upstream_info.sha256:
+        return False
+    if (directory, name) not in _conflicts_logged:
+        _conflicts_logged.add((directory, name))
+        logger.warning(
+            f"{name}: the file uploaded here ({local_sha[:12]}) differs from the file of the same name on the upstream "
+            f"index ({upstream_info.sha256[:12]}). The index lists the upstream file. "
+            f"Set PYPIHUB_FILE_CONFLICT=local to list the local one."
+        )
+    return True
+
+
 @app.route('/simple/<package>/')
 def simple_index(package):
     if not dist.valid_project_name(package):
@@ -702,9 +737,14 @@ def simple_index(package):
         except OSError:
             continue
         for name in names:
-            if name in seen or not dist.valid_filename(name) or not os.path.isfile(os.path.join(folder, name)):
+            path = os.path.join(folder, name)
+            if name in seen or not dist.valid_filename(name) or not os.path.isfile(path):
                 continue  # also hides the .part files of downloads in progress
-            info = upstream_by_name.get(name) if source == 'cached' else None
+            upstream_info = upstream_by_name.get(name)
+            if source == 'local' and upstream_info is not None and FILE_CONFLICT == 'upstream':
+                if _differs_from_upstream(directory, name, path, known_hashes, upstream_info):
+                    continue  # not marked as seen: the upstream file of this name is listed below instead
+            info = upstream_info if source == 'cached' else None
             sha = known_hashes.get((source, name)) or (info.sha256 if info else None)
             links.append(anchor(prefix, directory, name, sha, info))
             seen.add(name)

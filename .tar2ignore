@@ -1,0 +1,5 @@
+.git
+.pt
+gitignore_backup
+images
+*sublime*

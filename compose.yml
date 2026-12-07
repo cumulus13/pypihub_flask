@@ -1,0 +1,37 @@
+services:
+  pypihub:
+    build:
+      context: .
+      dockerfile: Dockerfile
+    container_name: pypihub
+    hostname: pypihub
+    image: pypihub:v4
+    env_file:
+    - ./.env
+    volumes:
+    - /mnt/c/PYTHON_MODULES:/data/packages:rw
+    - /mnt/c/PYTHON_MODULES:/data/caches:rw
+    - /containers/pypihub/pypihub/settings.py:/src/pypihub/settings.py:rw
+    - /containers/pypihub/pypihub/database.py:/src/pypihub/database.py:rw
+    - /containers/pypihub/pypihub/pypihub.ini:/src/pypihub/pypihub.ini:rw
+    ports:
+    - 5003:5000
+    tty: true
+    stdin_open: true
+    cap_add:
+    - SYS_ADMIN
+    security_opt:
+    - apparmor:unconfined
+    devices:
+    - /dev/fuse
+    deploy:
+      resources:
+        limits:
+          cpus: "0.5"
+          memory: 100M
+        reservations:
+          memory: 50M
+    extends:
+      file: ../logging.yml
+      service: logging-syslog-521
+    

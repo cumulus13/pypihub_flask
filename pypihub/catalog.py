@@ -20,6 +20,7 @@ from __future__ import annotations
 
 import json
 import logging
+import hashlib
 import os
 from dataclasses import dataclass, field
 from datetime import datetime, timezone
@@ -135,6 +136,18 @@ def _like_escape(value: str) -> str:
 
 def _utc_from_timestamp(ts: float) -> datetime:
     return datetime.fromtimestamp(ts, timezone.utc).replace(tzinfo=None)
+
+
+def file_sha256(path: str) -> Optional[str]:
+    """Hex SHA-256 of a file, or None when it cannot be read."""
+    digest = hashlib.sha256()
+    try:
+        with open(path, "rb") as handle:
+            for chunk in iter(lambda: handle.read(1024 * 1024), b""):
+                digest.update(chunk)
+    except OSError:
+        return None
+    return digest.hexdigest()
 
 
 def _same_dir(a: str, b: str) -> bool:
@@ -368,7 +381,7 @@ class Catalog:
         for source, root in roots:
             for project_dir, files in self._scan(root):
                 seen[source].add(project_dir)
-                self._sync_project(source, project_dir, files, counts)
+                self._sync_project(source, project_dir, files, counts, root)
 
         with self._session() as session:
             known = session.execute(select(DistFile.source, DistFile.project_name).distinct()).all()
@@ -405,7 +418,8 @@ class Catalog:
             if found:
                 yield directory.name, found
 
-    def _sync_project(self, source: str, project_dir: str, files: Dict[str, Tuple[int, float]], counts: dict) -> None:
+    def _sync_project(self, source: str, project_dir: str, files: Dict[str, Tuple[int, float]], counts: dict,
+                      root: Optional[str] = None) -> None:
         with self._session() as session:
             existing = {
                 row.filename: row
@@ -415,12 +429,19 @@ class Catalog:
             }
         for filename, (size, mtime) in files.items():
             row = existing.get(filename)
+            # The hash goes into the /simple/ index and pip checks the download against it, so a row must never keep
+            # the hash of an earlier file with the same name.
+            digest = file_sha256(os.path.join(root, project_dir, filename)) if root else None
             if row is None:
-                self.record_file(project_dir, filename, source, size, created_at=_utc_from_timestamp(mtime))
+                self.record_file(project_dir, filename, source, size, sha256=digest,
+                                 created_at=_utc_from_timestamp(mtime))
                 counts["added"] += 1
             elif int(row.size or 0) != size:
-                self.record_file(project_dir, filename, source, size)
-                counts["updated"] += 1
+                if digest:  # when the file cannot be read now, the next reindex removes or repairs the row
+                    self.record_file(project_dir, filename, source, size, sha256=digest)
+                    counts["updated"] += 1
+            elif not row.sha256 and digest:  # same file, hash never recorded
+                self.record_file(project_dir, filename, source, size, sha256=digest)
         stale = [fn for fn in existing if fn not in files]
         if stale:
             with self._session() as session:

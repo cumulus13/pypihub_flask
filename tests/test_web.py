@@ -606,7 +606,7 @@ def test_simple_index_merges_local_cached_and_upstream(client, server, upstream,
     upstream.add("demo", "demo-2.0.tar.gz", b"x", requires_python=">=3.9")
     upstream.add("demo", "demo-3.0.tar.gz", b"y", requires_python=">=3.10", yanked="bad release")
     body = client.get("/simple/demo/").get_data(as_text=True)
-    assert 'href="/packages/demo/demo-1.0.tar.gz"' in body
+    assert re.search(r'href="/packages/demo/demo-1\.0\.tar\.gz#sha256=[0-9a-f]{64}"', body)  # reindex records the hash
     assert re.search(r'href="/cache/demo/demo-2\.0\.tar\.gz#sha256=[0-9a-f]{64}" data-requires-python="&gt;=3\.9"', body)
     assert re.search(r'href="/cache/demo/demo-3\.0\.tar\.gz#sha256=[0-9a-f]{64}" data-requires-python="&gt;=3\.10" data-yanked="bad release"', body)
     assert '<meta name="pypi:repository-version" content="1.0">' in body and body.startswith("<!DOCTYPE html>")
@@ -615,7 +615,7 @@ def test_simple_index_merges_local_cached_and_upstream(client, server, upstream,
 def test_simple_index_finds_underscore_directories_by_normalised_name(client, upstream, add_file):
     add_file("local", "demo_pkg", "demo_pkg-1.0-py3-none-any.whl")
     body = client.get("/simple/demo-pkg/").get_data(as_text=True)
-    assert 'href="/packages/demo_pkg/demo_pkg-1.0-py3-none-any.whl"' in body
+    assert re.search(r'href="/packages/demo_pkg/demo_pkg-1\.0-py3-none-any\.whl(#sha256=[0-9a-f]{64})?"', body)
 
 
 def test_simple_index_includes_hashes_of_uploads(client, server, upstream):
@@ -657,6 +657,84 @@ def test_simple_index_hides_partial_downloads_and_odd_file_names(client, server,
     (server.cache / "demo" / "demo 3.0.tar.gz").write_bytes(b"x")
     body = client.get("/simple/demo/").get_data(as_text=True)
     assert "demo-1.0.tar.gz" in body and ".part" not in body and "demo 3.0" not in body
+
+
+# --------------------------------------------------------------------------
+# One file name, two builds: uploaded here and also published on pypi.org
+# --------------------------------------------------------------------------
+
+def _hash_in_index(client, project, filename):
+    body = client.get(f"/simple/{project}/").get_data(as_text=True)
+    found = re.search(rf'href="(/[a-z]+/[^"/]+/{re.escape(filename)})#sha256=([0-9a-f]{{64}})"', body)
+    return (found.group(1), found.group(2)) if found else (None, None)
+
+
+def test_a_file_also_published_on_pypi_with_another_hash_is_listed_with_the_pypi_hash(client, server, upstream, alice):
+    """pip --require-hashes, pip-compile, Poetry and uv lock files carry the hash pypi.org publishes."""
+    import hashlib
+
+    local, public = b"built for the local server", b"built for pypi.org"
+    assert upload(client, "six-1.0.tar.gz", local).status_code == 200
+    upstream.add("six", "six-1.0.tar.gz", public)
+    href, sha = _hash_in_index(client, "six", "six-1.0.tar.gz")
+    assert href == "/cache/six/six-1.0.tar.gz" and sha == hashlib.sha256(public).hexdigest()
+    served = client.get(href)  # and the bytes behind that link are the ones that hash belongs to
+    assert served.status_code == 200 and hashlib.sha256(served.data).hexdigest() == sha
+    assert client.get("/packages/six/six-1.0.tar.gz").data == local  # the uploaded file itself is untouched
+
+
+def test_the_same_file_on_both_sides_stays_local(client, upstream, alice):
+    assert upload(client, "six-1.0.tar.gz", b"identical").status_code == 200
+    upstream.add("six", "six-1.0.tar.gz", b"identical")
+    assert _hash_in_index(client, "six", "six-1.0.tar.gz")[0] == "/packages/six/six-1.0.tar.gz"
+
+
+def test_other_versions_are_not_affected_by_a_conflict(client, upstream, alice):
+    assert upload(client, "six-1.0.tar.gz", b"mine").status_code == 200
+    assert upload(client, "six-2.0.tar.gz", b"only mine").status_code == 200
+    upstream.add("six", "six-1.0.tar.gz", b"theirs")
+    upstream.add("six", "six-3.0.tar.gz", b"only theirs")
+    assert _hash_in_index(client, "six", "six-1.0.tar.gz")[0] == "/cache/six/six-1.0.tar.gz"
+    assert _hash_in_index(client, "six", "six-2.0.tar.gz")[0] == "/packages/six/six-2.0.tar.gz"
+    assert _hash_in_index(client, "six", "six-3.0.tar.gz")[0] == "/cache/six/six-3.0.tar.gz"
+
+
+def test_the_local_file_can_be_preferred_instead(client, server, upstream, alice, monkeypatch):
+    import hashlib
+
+    monkeypatch.setattr(server.module, "FILE_CONFLICT", "local")
+    assert upload(client, "six-1.0.tar.gz", b"mine").status_code == 200
+    upstream.add("six", "six-1.0.tar.gz", b"theirs")
+    href, sha = _hash_in_index(client, "six", "six-1.0.tar.gz")
+    assert href == "/packages/six/six-1.0.tar.gz" and sha == hashlib.sha256(b"mine").hexdigest()
+
+
+def test_while_the_upstream_is_down_the_local_file_is_listed(client, upstream, alice):
+    assert upload(client, "six-1.0.tar.gz", b"mine").status_code == 200
+    upstream.add("six", "six-1.0.tar.gz", b"theirs")
+    upstream.down = True
+    assert _hash_in_index(client, "six", "six-1.0.tar.gz")[0] == "/packages/six/six-1.0.tar.gz"
+
+
+def test_an_upstream_file_without_a_hash_cannot_be_compared_so_the_local_one_stays(client, upstream, alice):
+    assert upload(client, "six-1.0.tar.gz", b"mine").status_code == 200
+    upstream.add("six", "six-1.0.tar.gz", b"theirs", sha256=None)
+    assert _hash_in_index(client, "six", "six-1.0.tar.gz")[0] == "/packages/six/six-1.0.tar.gz"
+
+
+def test_a_local_file_with_no_recorded_hash_is_hashed_for_the_comparison(client, server, upstream, alice):
+    import hashlib
+
+    from pypihub.database import DistFile
+
+    assert upload(client, "six-1.0.tar.gz", b"mine").status_code == 200
+    with server.module.SessionLocal() as db:
+        db.query(DistFile).update({"sha256": None})
+        db.commit()
+    upstream.add("six", "six-1.0.tar.gz", b"theirs")
+    assert _hash_in_index(client, "six", "six-1.0.tar.gz")[0] == "/cache/six/six-1.0.tar.gz"
+    upstream.projects.clear()  # and the hash found on the way is kept
+    assert _hash_in_index(client, "six", "six-1.0.tar.gz")[1] == hashlib.sha256(b"mine").hexdigest()
 
 
 # --------------------------------------------------------------------------
